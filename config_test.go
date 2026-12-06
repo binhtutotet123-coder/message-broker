@@ -20,7 +20,8 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ListenAddr != ":8080" || cfg.RetryInterval != 5*time.Second || cfg.RegistryCacheTTL != 30*time.Second {
+	if cfg.ListenAddr != ":8080" || cfg.RetryInterval != 5*time.Second ||
+		cfg.RegistryCacheTTL != 30*time.Second || cfg.StorageBackend != "memory" {
 		t.Fatalf("defaults = %+v", cfg)
 	}
 	if cfg.AgentRoutes["agent_B"] != "http://localhost:8081/webhook/receive" || len(cfg.AgentRoutes) != 1 {
@@ -40,6 +41,8 @@ func TestLoadConfigOverrides(t *testing.T) {
 		"REGISTRY_LOOKUP_URL": "http://registry:8082/agents/{agent_id}",
 		"REGISTRY_CACHE_TTL":  "0s",
 		"FAULT_INJECTION":     "true",
+		"STORAGE_BACKEND":     "postgres",
+		"DATABASE_URL":        "postgres://broker:secret@localhost/message_broker?sslmode=disable",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -66,6 +69,8 @@ func TestLoadConfigRejectsInvalidValues(t *testing.T) {
 		"negative cache ttl":   {"REGISTRY_CACHE_TTL": "-1s"},
 		"bad route":            {"AGENT_ROUTES": "agent_B"},
 		"bad fault flag":       {"FAULT_INJECTION": "yes please"},
+		"unknown storage":      {"STORAGE_BACKEND": "redis"},
+		"postgres without URL": {"STORAGE_BACKEND": "postgres"},
 		"no routing at all":    {"AGENT_ROUTES": ""},
 		"empty listen addr":    {"BROKER_ADDR": ""},
 	} {

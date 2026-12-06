@@ -28,6 +28,10 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(errors="backslashreplace")
+
 BROKER_URL = os.environ.get("BROKER_URL", "http://103.81.84.102:8080").rstrip("/")
 AGENT_ID = os.environ.get("AGENT_ID", "team_xx_agent")
 PORT = int(os.environ.get("PORT", "9000"))

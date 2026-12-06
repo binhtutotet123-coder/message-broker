@@ -27,6 +27,10 @@ type config struct {
 	RegistryCacheTTL time.Duration
 	// FaultInjection is FAULT_INJECTION, which enables the /admin/fault API.
 	FaultInjection bool
+	// StorageBackend selects the in-memory or PostgreSQL message store.
+	StorageBackend string
+	// DatabaseURL is the PostgreSQL connection URL when StorageBackend is postgres.
+	DatabaseURL string
 }
 
 // loadConfig reads settings through lookup (os.LookupEnv in production).
@@ -43,6 +47,8 @@ func loadConfig(lookup func(string) (string, bool)) (config, error) {
 	cfg := config{
 		ListenAddr:        get("BROKER_ADDR", ":8080"),
 		RegistryLookupURL: get("REGISTRY_LOOKUP_URL", ""),
+		StorageBackend:    get("STORAGE_BACKEND", "memory"),
+		DatabaseURL:       get("DATABASE_URL", ""),
 	}
 	if cfg.ListenAddr == "" {
 		return config{}, errors.New("BROKER_ADDR must not be empty")
@@ -62,6 +68,16 @@ func loadConfig(lookup func(string) (string, bool)) (config, error) {
 		if cfg.FaultInjection, err = strconv.ParseBool(raw); err != nil {
 			return config{}, fmt.Errorf("FAULT_INJECTION must be true or false: %w", err)
 		}
+	}
+
+	switch cfg.StorageBackend {
+	case "memory":
+	case "postgres":
+		if cfg.DatabaseURL == "" {
+			return config{}, errors.New("DATABASE_URL is required when STORAGE_BACKEND=postgres")
+		}
+	default:
+		return config{}, errors.New("STORAGE_BACKEND must be memory or postgres")
 	}
 
 	if len(cfg.AgentRoutes) == 0 && cfg.RegistryLookupURL == "" {

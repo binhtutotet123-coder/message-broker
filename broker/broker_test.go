@@ -363,6 +363,74 @@ func TestAcceptRequiresMessageID(t *testing.T) {
 	}
 }
 
+func TestExpiredMessageMovesToDeadLetterAndCannotBeAcknowledged(t *testing.T) {
+	messageBroker, err := New(func(context.Context, models.MessageEnvelope, string) error {
+		t.Fatal("expired message was delivered")
+		return nil
+	}, time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope := testEnvelope("expired-message")
+	envelope.Timestamp = time.Now().Add(-2 * time.Second)
+	envelope.TTL = 1
+
+	accepted, duplicate, err := messageBroker.Accept(envelope, "trace-expired")
+	if err != nil || duplicate || accepted.Status != StatusDeadLetter {
+		t.Fatalf("expired accept = (%+v, duplicate=%t, err=%v), want DeadLetter", accepted, duplicate, err)
+	}
+	if _, err := messageBroker.Acknowledge(envelope.MessageID, envelope.To, AckSuccess); !errors.Is(err, ErrMessageDeadLetter) {
+		t.Fatalf("ACK error = %v, want ErrMessageDeadLetter", err)
+	}
+	deadLetters, err := messageBroker.DeadLetters(10)
+	if err != nil || len(deadLetters) != 1 || deadLetters[0].Envelope.MessageID != envelope.MessageID {
+		t.Fatalf("dead letters = (%v, %v), want expired message", deadLetters, err)
+	}
+	if _, found, err := messageBroker.store.ClaimDue(time.Now(), time.Now().Add(time.Second), "token", nil); err != nil || found {
+		t.Fatalf("expired claim = (found=%t, err=%v), want no claim", found, err)
+	}
+}
+
+func TestPendingMessageExpiresIntoDeadLetter(t *testing.T) {
+	messageBroker, err := New(func(context.Context, models.MessageEnvelope, string) error {
+		t.Fatal("message past its TTL was delivered")
+		return nil
+	}, time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope := testEnvelope("expires-after-accept")
+	envelope.Timestamp = time.Now()
+	envelope.TTL = 1
+	accepted, _, err := messageBroker.Accept(envelope, "trace-expiry")
+	if err != nil || accepted.Status != StatusPending {
+		t.Fatalf("initial status = (%+v, %v), want Pending", accepted, err)
+	}
+
+	time.Sleep(time.Until(envelope.Timestamp.Add(2 * time.Second)))
+	status, found, err := messageBroker.Get(envelope.MessageID)
+	if err != nil || !found || status.Status != StatusDeadLetter {
+		t.Fatalf("expired status = (%+v, found=%t, err=%v), want DeadLetter", status, found, err)
+	}
+	if _, err := messageBroker.Acknowledge(envelope.MessageID, envelope.To, AckSuccess); !errors.Is(err, ErrMessageDeadLetter) {
+		t.Fatalf("ACK error after TTL = %v, want ErrMessageDeadLetter", err)
+	}
+}
+
+func TestAcceptRejectsInvalidTTL(t *testing.T) {
+	messageBroker, err := New(func(context.Context, models.MessageEnvelope, string) error { return nil }, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ttl := range []int{-1, int(maxTTLSeconds + 1)} {
+		envelope := testEnvelope("invalid-ttl")
+		envelope.TTL = ttl
+		if _, _, err := messageBroker.Accept(envelope, "trace"); !errors.Is(err, ErrInvalidTTL) {
+			t.Errorf("TTL %d error = %v, want ErrInvalidTTL", ttl, err)
+		}
+	}
+}
+
 // TestNewWithStoreUsesProvidedStore verifies the broker can be wired to another backend.
 func TestNewWithStoreUsesProvidedStore(t *testing.T) {
 	store := NewMemoryStore()

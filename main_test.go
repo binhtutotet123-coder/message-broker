@@ -95,6 +95,27 @@ func TestSendDeduplicatesAndAcknowledgesMessage(t *testing.T) {
 	}
 }
 
+func TestReadyHandlerChecksDependencies(t *testing.T) {
+	tests := []struct {
+		name       string
+		ready      func(context.Context) error
+		wantStatus int
+	}{
+		{name: "ready", ready: func(context.Context) error { return nil }, wantStatus: http.StatusOK},
+		{name: "dependency unavailable", ready: func(context.Context) error { return errors.New("database down") }, wantStatus: http.StatusServiceUnavailable},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			handler := (&apiServer{ready: testCase.ready}).handler()
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			if response.Code != testCase.wantStatus {
+				t.Fatalf("/readyz status = %d, want %d", response.Code, testCase.wantStatus)
+			}
+		})
+	}
+}
+
 // TestSendRejectsMessageIDReuseWithDifferentContent verifies conflicting retries fail.
 func TestSendRejectsMessageIDReuseWithDifferentContent(t *testing.T) {
 	messageBroker, err := broker.New(func(context.Context, models.MessageEnvelope, string) error {
@@ -116,6 +137,41 @@ func TestSendRejectsMessageIDReuseWithDifferentContent(t *testing.T) {
 		if body == second && response.Code != http.StatusConflict {
 			t.Fatalf("conflicting /send status = %d, want %d", response.Code, http.StatusConflict)
 		}
+	}
+}
+
+func TestMessageStatusAndDeadLetterEndpoints(t *testing.T) {
+	messageBroker, err := broker.New(func(context.Context, models.MessageEnvelope, string) error { return nil }, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := (&apiServer{broker: messageBroker}).handler()
+	expired := models.MessageEnvelope{
+		MessageID: "api-expired", Timestamp: time.Now().Add(-2 * time.Second), TTL: 1,
+		From: "agent-a", To: "agent-b", Type: "request", Payload: map[string]interface{}{},
+	}
+	body, err := json.Marshal(expired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := serve(handler, http.MethodPost, "/send", string(body), nil)
+	if accepted.Code != http.StatusAccepted || !strings.Contains(accepted.Body.String(), string(broker.StatusDeadLetter)) {
+		t.Fatalf("expired /send = %d %s, want accepted as DeadLetter", accepted.Code, accepted.Body.String())
+	}
+
+	status := serve(handler, http.MethodGet, "/messages/api-expired", "", nil)
+	if status.Code != http.StatusOK || !strings.Contains(status.Body.String(), `"status":"DeadLetter"`) {
+		t.Fatalf("message status = %d %s, want DeadLetter", status.Code, status.Body.String())
+	}
+	deadLetters := serve(handler, http.MethodGet, "/dead-letter?limit=10", "", nil)
+	if deadLetters.Code != http.StatusOK || !strings.Contains(deadLetters.Body.String(), `"message_id":"api-expired"`) {
+		t.Fatalf("dead-letter list = %d %s, want api-expired", deadLetters.Code, deadLetters.Body.String())
+	}
+	if missing := serve(handler, http.MethodGet, "/messages/unknown", "", nil); missing.Code != http.StatusNotFound {
+		t.Fatalf("unknown message status = %d, want 404", missing.Code)
+	}
+	if invalidLimit := serve(handler, http.MethodGet, "/dead-letter?limit=1001", "", nil); invalidLimit.Code != http.StatusBadRequest {
+		t.Fatalf("invalid dead-letter limit = %d, want 400", invalidLimit.Code)
 	}
 }
 
@@ -186,6 +242,14 @@ func TestSendValidatesEnvelopeRequiredFields(t *testing.T) {
 			name: "missing payload",
 			body: `{"message_id":"m3","timestamp":"2026-10-24T00:00:00Z","from":"agent-a","to":"agent-b","type":"request"}`,
 		},
+		{
+			name: "negative ttl",
+			body: `{"message_id":"m4","timestamp":"2026-10-24T00:00:00Z","ttl":-1,"from":"agent-a","to":"agent-b","type":"request","payload":{}}`,
+		},
+		{
+			name: "ttl exceeds supported range",
+			body: `{"message_id":"m5","timestamp":"2026-10-24T00:00:00Z","ttl":9223372037,"from":"agent-a","to":"agent-b","type":"request","payload":{}}`,
+		},
 	}
 
 	for _, testCase := range cases {
@@ -215,6 +279,14 @@ func TestSendRejectsIdentifiersWithSurroundingWhitespace(t *testing.T) {
 		{
 			name: "message_id",
 			body: `{"message_id":" m1","timestamp":"2026-10-24T00:00:00Z","from":"agent-a","to":"agent-b","type":"request","payload":{}}`,
+		},
+		{
+			name: "message_id containing slash",
+			body: `{"message_id":"order/2026/001","timestamp":"2026-10-24T00:00:00Z","from":"agent-a","to":"agent-b","type":"request","payload":{}}`,
+		},
+		{
+			name: "message_id is a dot path segment",
+			body: `{"message_id":"..","timestamp":"2026-10-24T00:00:00Z","from":"agent-a","to":"agent-b","type":"request","payload":{}}`,
 		},
 		{
 			name: "from",

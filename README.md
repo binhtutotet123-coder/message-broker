@@ -50,6 +50,22 @@ broker với `REGISTRY_LOOKUP_URL='http://localhost:8082/agents/{agent_id}'`.
 | `REGISTRY_LOOKUP_URL` | (trống)                                         | URL tra cứu registry, phải chứa `{agent_id}` |
 | `REGISTRY_CACHE_TTL`  | `30s`                                           | Thời gian cache kết quả registry (`0s` = không cache) |
 | `FAULT_INJECTION`     | `false`                                         | Bật API `/admin/fault` |
+| `STORAGE_BACKEND`     | `memory`                                        | `memory` hoặc `postgres` |
+| `DATABASE_URL`        | (trống)                                         | PostgreSQL URL, bắt buộc khi `STORAGE_BACKEND=postgres` |
+
+## Trạng thái delivery và TTL
+
+- `POST /send` nhận message idempotent theo `message_id`; gửi lại cùng ID với nội dung
+  khác trả `409`.
+- `GET /messages/{message_id}` xem trạng thái `Pending`, `Delivered` hoặc `DeadLetter`,
+  cùng Trace ID và số lần broker đã giao.
+- `ttl` được tính từ `timestamp`; `ttl=0` hoặc bỏ trống nghĩa là không hết hạn. Message
+  quá hạn không được giao tiếp, ACK bị từ chối và message được chuyển vào dead-letter
+  queue, xem qua `GET /dead-letter?limit=100`.
+- Queue mặc định dùng RAM để `go run .` thuận tiện cho phát triển; dữ liệu mất khi broker
+  khởi động lại. Cả hai Docker Compose stack đều dùng PostgreSQL với volume bền vững.
+  PostgreSQL tự áp dụng migration khi broker khởi động; `/readyz` kiểm tra kết nối database.
+  Trên server, đổi `POSTGRES_PASSWORD` trong `.env` trước khi triển khai.
 
 ## Định tuyến
 
@@ -59,7 +75,7 @@ Người nhận (trường `to`) lấy tin theo một trong hai cách:
   agent đang kéo tin (và 60 giây sau lần kéo cuối), worker không gọi webhook của agent đó. Tin kéo về
   vẫn phải ACK; chưa ACK thì sau `RETRY_INTERVAL` tin lại nằm trong lần kéo tiếp theo.
 - **Webhook**: broker tra địa chỉ theo thứ tự `AGENT_ROUTES` trước, sau đó tới Service Registry, rồi
-  POST tin tới đó và thử lại sau `RETRY_INTERVAL` cho tới khi có ACK.
+  POST tin tới đó và thử lại sau `RETRY_INTERVAL` cho tới khi có ACK hoặc message hết TTL.
 
 `POST /send` trả `404` nếu người nhận không có ở đâu cả: không có trong `AGENT_ROUTES`, không có trong
 Registry (hoặc Registry ghi `status: UNREGISTERED`), và không đang kéo tin. Nếu Registry đang lỗi,
@@ -100,8 +116,9 @@ Demo trọn kịch bản trên hệ thống đang chạy:
 ./scripts/fault-demo.sh
 ```
 
-Script gửi 20 tin trong lúc bật lỗi rồi kiểm tra Agent B xử lý đủ 20 tin, mỗi tin đúng một
-lần. Bản tự động của kịch bản này là test `TestFaultInjectionEveryMessageDeliveredAndProcessedOnce`.
+Script gửi 20 tin trong lúc bật lỗi rồi kiểm tra Agent B xử lý đủ 20 message với
+deduplication trong bộ nhớ của mock Agent. Bản tự động của kịch bản này là test
+`TestFaultInjectionEveryMessageDeliveredAndProcessedOnce`.
 
 ## Lưu ý cho các team Agent
 

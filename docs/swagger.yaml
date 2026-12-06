@@ -12,12 +12,20 @@ servers:
     description: Broker Local Server
 
 paths:
+  /readyz:
+    get:
+      summary: Kiểm tra broker và các dependency đã sẵn sàng
+      description: Kiểm tra kết nối PostgreSQL khi broker dùng storage postgres.
+      responses:
+        '200':
+          description: Broker sẵn sàng nhận và xử lý message.
+        '503':
+          description: PostgreSQL chưa sẵn sàng.
+
   /send:
     post:
       summary: Nhận tin nhắn từ Agent nguồn (Ingestion)
       description: Nhận Message Envelope từ Agent gửi và đưa vào hàng đợi (Queue) để định tuyến.
-      security:
-        - BearerAuth: []
       parameters:
         - in: header
           name: X-Trace-Id
@@ -38,8 +46,6 @@ paths:
             Gửi lại đúng tin cũ (cùng message_id, cùng nội dung) cũng trả 202, kèm "duplicate": true.
         '400':
           $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
         '404':
           description: |
             Người nhận (to) không tồn tại: không có trong bảng định tuyến, không có trong Service Registry
@@ -66,8 +72,6 @@ paths:
         Mỗi tin trả về vẫn phải ACK qua /messages/{message_id}/ack. Chưa ACK thì sau RETRY_INTERVAL (5 giây) tin lại có trong lần gọi tiếp theo,
         nên Agent phải lọc trùng theo message_id. Trong lúc một Agent đang gọi API này (và 60 giây sau lần gọi cuối), Broker không đẩy webhook tới Agent đó.
         Agent không có webhook mà đăng ký ở Service Registry thì ghi endpoint là https://pull.invalid: Broker không bao giờ đẩy webhook tới Agent đó.
-      security:
-        - BearerAuth: []
       parameters:
         - in: query
           name: agent_id
@@ -109,8 +113,6 @@ paths:
                           example: "trace-42"
         '400':
           $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalServerError'
 
@@ -120,8 +122,6 @@ paths:
       description: |
         RẤT QUAN TRỌNG: Sau khi Agent đích xử lý xong tin nhắn (dù nhận qua Push hay Pull), BẮT BUỘC phải gọi API này. 
         Nếu không gọi, Broker sẽ coi như Agent bị sập và tự động GỬI LẠI (Retry) tin nhắn này sau vài giây.
-      security:
-        - BearerAuth: []
       parameters:
         - in: path
           name: message_id
@@ -148,11 +148,9 @@ paths:
                   description: Kết quả xử lý nghiệp vụ tại Agent.
       responses:
         '200':
-          description: Broker đã ghi nhận và xóa tin nhắn khỏi hàng đợi (Đổi thành Delivered/Completed).
+          description: Broker đã ghi nhận ACK và cập nhật trạng thái Delivered.
         '400':
           $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
         '403':
           description: agent_id không phải người nhận (to) của tin này.
           content:
@@ -165,17 +163,64 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorModel'
+        '410':
+          description: Message đã hết TTL và được chuyển vào dead-letter queue.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorModel'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /messages/{message_id}:
+    get:
+      summary: Xem trạng thái delivery của message
+      parameters:
+        - in: path
+          name: message_id
+          required: true
+          schema:
+            type: string
+            pattern: '^(?!\.{1,2}$)[A-Za-z0-9_.:-]+$'
+      responses:
+        '200':
+          description: Trạng thái hiện tại và số lần giao hàng.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageStatus'
+        '404':
+          description: Không có message với ID này.
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /dead-letter:
+    get:
+      summary: Liệt kê message đã hết TTL
+      parameters:
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+            maximum: 1000
+      responses:
+        '200':
+          description: Các message trong dead-letter queue, sắp theo thời điểm hết hạn.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DeadLetter'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '500':
           $ref: '#/components/responses/InternalServerError'
 
 components:
-  securitySchemes:
-    BearerAuth:
-      type: http
-      scheme: bearer
-      bearerFormat: JWT
-      description: Bắt buộc truyền Token do Team 3 (Identity Gateway) cấp.
-
   schemas:
     MessageEnvelope:
       type: object
@@ -190,6 +235,7 @@ components:
       properties:
         message_id:
           type: string
+          pattern: '^(?!\.{1,2}$)[A-Za-z0-9_.:-]+$'
           description: Khóa chính duy nhất. Dùng để Broker và Agent nhận diện chống gửi đúp (Idempotency).
           example: "m123"
         conversation_id:
@@ -203,7 +249,9 @@ components:
           example: "2026-10-18T20:34:00Z"
         ttl:
           type: integer
-          description: Thời gian sống của tin nhắn tính bằng giây (Time-To-Live). Nếu quá hạn sẽ bị đẩy vào Dead-letter queue.
+          minimum: 0
+          maximum: 9223372036
+          description: Thời gian sống tính bằng giây từ timestamp. 0 hoặc bỏ trống là không hết hạn; quá hạn chuyển vào dead-letter queue.
           example: 3600
         from:
           type: string
@@ -228,6 +276,34 @@ components:
             action: "search"
             keyword: "thời tiết hôm nay"
 
+    MessageStatus:
+      type: object
+      properties:
+        message_id:
+          type: string
+        status:
+          type: string
+          enum: [Pending, Delivered, DeadLetter]
+        trace_id:
+          type: string
+        attempts:
+          type: integer
+
+    DeadLetter:
+      type: object
+      properties:
+        message_id:
+          type: string
+        trace_id:
+          type: string
+        status:
+          type: string
+          enum: [DeadLetter]
+        attempts:
+          type: integer
+        envelope:
+          $ref: '#/components/schemas/MessageEnvelope'
+
     ErrorModel:
       type: object
       description: Cấu trúc lỗi chung trả về cho Client.
@@ -244,12 +320,6 @@ components:
   responses:
     BadRequest:
       description: Yêu cầu không hợp lệ (sai format JSON, thiếu trường bắt buộc,...).
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorModel'
-    Unauthorized:
-      description: Không có quyền truy cập (Thiếu hoặc sai token JWT).
       content:
         application/json:
           schema:

@@ -55,7 +55,7 @@ Mọi tin là một JSON object:
 | `payload` | Có | Nội dung, phải là một JSON object `{...}` (có thể rỗng `{}`) |
 | `conversation_id` | Không | ID của cả cuộc hội thoại, giữ nguyên qua các tin hỏi/đáp |
 | `reply_to` | Không | `message_id` của tin mà tin này đang trả lời |
-| `ttl` | Không | Thời gian sống (giây). **Chưa được áp dụng** |
+| `ttl` | Không | Thời gian sống tính từ `timestamp` (giây). `0` hoặc bỏ trống là không hết hạn; message quá hạn chuyển vào dead-letter queue |
 
 ```json
 {
@@ -156,8 +156,11 @@ curl -X POST http://103.81.84.102:8080/messages/m-123/ack \
 | `400` | Thiếu `agent_id`, hoặc `status` không phải `success`/`failed` |
 | `403` | `agent_id` không phải người nhận của tin này |
 | `404` | Không có tin với `message_id` này |
+| `410` | Tin đã hết TTL và được chuyển vào dead-letter queue |
 
 **Không gọi ACK thì broker gửi lại tin mãi**, mỗi 5 giây một lần.
+Message có `ttl` dương không được giao sau thời điểm `timestamp + ttl`; xem trạng thái tại
+`GET /messages/{message_id}` hoặc danh sách dead-letter tại `GET /dead-letter`.
 
 ## 6. Bắt buộc: lọc tin trùng
 
@@ -196,12 +199,13 @@ AGENT_ID=team_08_news python agent.py send agent_B xin chào
 
 Logic của agent nằm trong hàm `handle()`: sửa hàm này, phần còn lại giữ nguyên.
 
-## 9. Chưa có, sẽ bổ sung
+## 9. Giới hạn hiện tại
 
-- **Xác thực token (Team 3):** sau này mọi request cần header `Authorization: Bearer <token>`.
-- **Nối với Service Registry của Team 1 trên server:** broker đã tra được Registry (đã chạy thử), đang
-  chờ hai nhóm mở kết nối giữa hai server.
-- **TTL và Dead-letter queue:** hiện tin không giao được sẽ được thử lại mãi.
-- **Lưu database:** hiện broker lưu tin trong bộ nhớ, broker khởi động lại thì tin chưa giao bị mất.
+- Chạy trực tiếp bằng `go run .` mặc định lưu queue trong RAM; khởi động lại tiến trình sẽ mất
+  message chưa hoàn tất. Các Docker Compose stack dùng PostgreSQL với volume để giữ message qua
+  lần broker khởi động lại; triển khai server cần đặt `POSTGRES_PASSWORD` trong `.env`.
+- Message có TTL được đưa vào dead-letter queue khi hết hạn; có thể xem trạng thái qua
+  `GET /messages/{message_id}` và danh sách qua `GET /dead-letter`.
+- Delivery là at-least-once: Agent cần deduplicate theo `message_id` và ACK lại cả message trùng.
 
 Có vấn đề khi kết nối, nhắn Team 2 trong nhóm chat của lớp, kèm `message_id` và `X-Trace-Id` của tin.
