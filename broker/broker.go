@@ -23,6 +23,8 @@ const (
 	StatusPending Status = "Pending"
 	// StatusDelivered means the recipient acknowledged successful processing.
 	StatusDelivered Status = "Delivered"
+	// StatusDeadLetter means the message expired before it was acknowledged.
+	StatusDeadLetter Status = "DeadLetter"
 
 	// AckSuccess is the ACK outcome that marks a message as delivered.
 	AckSuccess = "success"
@@ -49,6 +51,10 @@ var (
 	// webhook, for example it registered https://pull.invalid in the Service Registry.
 	// The worker then leaves its messages for GET /receive instead of retrying.
 	ErrPullOnly = errors.New("recipient has no webhook and fetches its messages with GET /receive")
+	// ErrInvalidTTL indicates a negative or too-large message TTL.
+	ErrInvalidTTL = errors.New("ttl is outside the supported range")
+	// ErrMessageDeadLetter indicates an expired message cannot be acknowledged.
+	ErrMessageDeadLetter = errors.New("message has expired and is in the dead-letter queue")
 )
 
 // DeliveryFunc sends an envelope to its recipient and reports transport failures.
@@ -233,6 +239,9 @@ func (b *Broker) Accept(envelope models.MessageEnvelope, traceID string) (Snapsh
 	if strings.TrimSpace(envelope.MessageID) == "" {
 		return Snapshot{}, false, ErrInvalidMessageID
 	}
+	if envelope.TTL < 0 || int64(envelope.TTL) > maxTTLSeconds {
+		return Snapshot{}, false, ErrInvalidTTL
+	}
 
 	encoded, err := json.Marshal(envelope)
 	if err != nil {
@@ -243,17 +252,30 @@ func (b *Broker) Accept(envelope models.MessageEnvelope, traceID string) (Snapsh
 		return Snapshot{}, false, fmt.Errorf("copy message: %w", err)
 	}
 
+	now := time.Now()
+	status := StatusPending
+	if messageExpired(envelope, now) {
+		status = StatusDeadLetter
+	}
 	record, duplicate, err := b.store.Accept(MessageRecord{
 		Envelope:      storedEnvelope,
 		Encoded:       encoded,
 		TraceID:       traceID,
-		Status:        StatusPending,
-		NextAttemptAt: time.Now(),
+		Status:        status,
+		NextAttemptAt: now,
 	})
 	if err != nil {
 		return Snapshot{}, false, err
 	}
 	return snapshot(record), duplicate, nil
+}
+
+// DeadLetters returns expired messages ordered by expiration time.
+func (b *Broker) DeadLetters(limit int) ([]MessageRecord, error) {
+	if limit < 1 || limit > 1000 {
+		return nil, errors.New("limit must be between 1 and 1000")
+	}
+	return b.store.ListDeadLetters(limit)
 }
 
 // Acknowledge records the recipient's processing result for a pending message.
@@ -284,6 +306,9 @@ func (b *Broker) RunWorker(ctx context.Context) {
 	defer ticker.Stop()
 
 	for {
+		if err := b.store.ExpireDue(); err != nil {
+			log.Printf("Expire messages: %v", err)
+		}
 		b.dispatchDue(ctx)
 		select {
 		case <-ctx.Done():

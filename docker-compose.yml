@@ -18,15 +18,34 @@ services:
       REGISTRY_LOOKUP_URL: "http://registry:8082/agents/{agent_id}"
       REGISTRY_CACHE_TTL: "30s"
       FAULT_INJECTION: "true" # bật /admin/fault cho demo; đặt "false" khi chạy thật
+      STORAGE_BACKEND: "postgres"
+      DATABASE_URL: "postgres://broker:broker-local-password@postgres:5432/message_broker?sslmode=disable"
     ports:
       - "8080:8080"
     depends_on:
-      - registry
+      registry:
+        condition: service_started
+      postgres:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
       interval: 5s
       timeout: 2s
       retries: 5
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: message_broker
+      POSTGRES_USER: broker
+      POSTGRES_PASSWORD: broker-local-password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U broker -d message_broker"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   registry:
     <<: *app
@@ -51,3 +70,6 @@ services:
     depends_on:
       broker:
         condition: service_healthy
+
+volumes:
+  postgres_data:

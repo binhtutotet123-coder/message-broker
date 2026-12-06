@@ -27,13 +27,38 @@ services:
       REGISTRY_LOOKUP_URL: "${REGISTRY_LOOKUP_URL:-}"
       REGISTRY_CACHE_TTL: "${REGISTRY_CACHE_TTL:-30s}"
       FAULT_INJECTION: "false"
+      STORAGE_BACKEND: "postgres"
+      DATABASE_URL: "postgres://broker:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/message_broker?sslmode=disable"
     ports:
       - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
       interval: 10s
       timeout: 2s
       retries: 5
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: message_broker
+      POSTGRES_USER: broker
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U broker -d message_broker"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   test-agent:
     <<: *app
@@ -88,3 +113,6 @@ networks:
     ipam:
       config:
         - subnet: "${BROKER_NETWORK_SUBNET:-10.213.0.0/24}"
+
+volumes:
+  postgres_data:

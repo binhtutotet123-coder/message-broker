@@ -22,6 +22,7 @@ const (
 	defaultReceiveLimit = 10
 	maxReceiveLimit     = 100
 	maxReceiveWait      = 30 * time.Second
+	maxDeadLetterLimit  = 1000
 )
 
 type apiServer struct {
@@ -31,6 +32,8 @@ type apiServer struct {
 	// checkRecipient, when set, makes /send reject recipients it reports as
 	// routing.ErrAgentNotFound. Other errors (a registry outage) do not block /send.
 	checkRecipient func(ctx context.Context, agentID string) error
+	// ready verifies critical dependencies used by the broker.
+	ready func(ctx context.Context) error
 }
 
 // pulledMessage is one item of the GET /receive response: the envelope plus its trace ID.
@@ -52,7 +55,9 @@ func (s *apiServer) handler() http.Handler {
 	mux.HandleFunc("/receive", s.receiveHandler)
 	mux.HandleFunc("/ack", s.ackHandler)
 	mux.HandleFunc("/messages/", s.messageAckHandler)
+	mux.HandleFunc("/dead-letter", s.deadLetterHandler)
 	mux.HandleFunc("/healthz", healthHandler)
+	mux.HandleFunc("/readyz", s.readyHandler)
 	if s.faultInjector != nil {
 		mux.Handle("/admin/fault", s.faultInjector.Handler())
 	}
@@ -63,6 +68,17 @@ func (s *apiServer) handler() http.Handler {
 func healthHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Write([]byte("ok\n"))
+}
+
+func (s *apiServer) readyHandler(w http.ResponseWriter, r *http.Request) {
+	if s.ready != nil {
+		if err := s.ready(r.Context()); err != nil {
+			log.Printf("readiness check failed: %v", err)
+			writeError(w, http.StatusServiceUnavailable, http.StatusServiceUnavailable, "Service is not ready")
+			return
+		}
+	}
+	healthHandler(w, r)
 }
 
 // sendHandler validates and accepts a new envelope for asynchronous delivery.
@@ -93,6 +109,9 @@ func (s *apiServer) sendHandler(w http.ResponseWriter, r *http.Request) {
 	snapshot, duplicate, err := s.broker.Accept(envelope, traceID)
 	switch {
 	case errors.Is(err, broker.ErrInvalidMessageID):
+		writeError(w, http.StatusBadRequest, 400, err.Error())
+		return
+	case errors.Is(err, broker.ErrInvalidTTL):
 		writeError(w, http.StatusBadRequest, 400, err.Error())
 		return
 	case errors.Is(err, broker.ErrMessageIDConflict):
@@ -206,24 +225,95 @@ func (s *apiServer) ackHandler(w http.ResponseWriter, r *http.Request) {
 
 // messageAckHandler accepts ACK requests using the documented message-specific route.
 func (s *apiServer) messageAckHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
 	const prefix = "/messages/"
 	const suffix = "/ack"
 	path := r.URL.Path
-	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
+	if !strings.HasPrefix(path, prefix) {
 		http.NotFound(w, r)
 		return
 	}
-	messageID := strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
+	pathID := strings.TrimPrefix(path, prefix)
+	isAck := strings.HasSuffix(pathID, suffix)
+	messageID := pathID
+	if isAck {
+		messageID = strings.TrimSuffix(pathID, suffix)
+	}
 	if messageID == "" || strings.Contains(messageID, "/") {
 		http.NotFound(w, r)
 		return
 	}
-	s.handleAck(w, r, messageID)
+	if isAck {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleAck(w, r, messageID)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.messageStatusHandler(w, r, messageID)
+}
+
+func (s *apiServer) messageStatusHandler(w http.ResponseWriter, _ *http.Request, messageID string) {
+	snapshot, found, err := s.broker.Get(messageID)
+	if err != nil {
+		log.Printf("Get message status %s: %v", messageID, err)
+		writeError(w, http.StatusInternalServerError, http.StatusInternalServerError, "Could not read message status")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, http.StatusNotFound, broker.ErrMessageNotFound.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(map[string]interface{}{
+		"message_id": snapshot.MessageID,
+		"status":     snapshot.Status,
+		"trace_id":   snapshot.TraceID,
+		"attempts":   snapshot.Attempts,
+	}); err != nil {
+		log.Printf("Encode message status: %v", err)
+	}
+}
+
+func (s *apiServer) deadLetterHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	limit := 100
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > maxDeadLetterLimit {
+			writeError(w, http.StatusBadRequest, http.StatusBadRequest,
+				fmt.Sprintf("limit must be an integer from 1 to %d", maxDeadLetterLimit))
+			return
+		}
+		limit = value
+	}
+	records, err := s.broker.DeadLetters(limit)
+	if err != nil {
+		log.Printf("List dead-letter messages: %v", err)
+		writeError(w, http.StatusInternalServerError, http.StatusInternalServerError, "Could not list dead-letter messages")
+		return
+	}
+	response := make([]map[string]interface{}, 0, len(records))
+	for _, record := range records {
+		response = append(response, map[string]interface{}{
+			"message_id": record.Envelope.MessageID,
+			"trace_id":   record.TraceID,
+			"status":     record.Status,
+			"attempts":   record.Attempts,
+			"envelope":   record.Envelope,
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(response); err != nil {
+		log.Printf("Encode dead-letter messages: %v", err)
+	}
 }
 
 // handleAck validates an ACK and updates the corresponding delivery status.
@@ -242,7 +332,7 @@ func (s *apiServer) handleAck(w http.ResponseWriter, r *http.Request, pathMessag
 		}
 		messageID = pathMessageID
 	}
-	if message := validateIdentifier("message_id", messageID); message != "" {
+	if message := validateMessageID(messageID); message != "" {
 		writeError(w, http.StatusBadRequest, 400, message)
 		return
 	}
@@ -262,6 +352,9 @@ func (s *apiServer) handleAck(w http.ResponseWriter, r *http.Request, pathMessag
 		return
 	case errors.Is(err, broker.ErrAgentMismatch):
 		writeError(w, http.StatusForbidden, 403, err.Error())
+		return
+	case errors.Is(err, broker.ErrMessageDeadLetter):
+		writeError(w, http.StatusGone, http.StatusGone, err.Error())
 		return
 	case err != nil:
 		log.Printf("Acknowledge message %s: %v", messageID, err)
@@ -301,7 +394,13 @@ func validateEnvelope(envelope models.MessageEnvelope) string {
 		{field: "from", value: envelope.From},
 		{field: "to", value: envelope.To},
 	} {
-		if message := validateIdentifier(identifier.field, identifier.value); message != "" {
+		var message string
+		if identifier.field == "message_id" {
+			message = validateMessageID(identifier.value)
+		} else {
+			message = validateIdentifier(identifier.field, identifier.value)
+		}
+		if message != "" {
 			return message
 		}
 	}
@@ -309,6 +408,10 @@ func validateEnvelope(envelope models.MessageEnvelope) string {
 	switch {
 	case envelope.Timestamp.IsZero():
 		return "timestamp is required"
+	case envelope.TTL < 0:
+		return "ttl must not be negative"
+	case int64(envelope.TTL) > (1<<63-1)/int64(time.Second):
+		return "ttl is too large"
 	case envelope.Type != "request" && envelope.Type != "response" && envelope.Type != "final":
 		return "type must be request, response, or final"
 	case envelope.Payload == nil:
@@ -325,6 +428,24 @@ func validateIdentifier(field, value string) string {
 	}
 	if strings.TrimSpace(value) != value {
 		return field + " must not have leading or trailing whitespace"
+	}
+	return ""
+}
+
+func validateMessageID(value string) string {
+	if message := validateIdentifier("message_id", value); message != "" {
+		return message
+	}
+	if value == "." || value == ".." {
+		return "message_id must not be '.' or '..'"
+	}
+	for _, char := range value {
+		if (char < 'a' || char > 'z') &&
+			(char < 'A' || char > 'Z') &&
+			(char < '0' || char > '9') &&
+			char != '_' && char != '-' && char != '.' && char != ':' {
+			return "message_id may only contain letters, numbers, '_', '-', '.', and ':'"
+		}
 	}
 	return ""
 }

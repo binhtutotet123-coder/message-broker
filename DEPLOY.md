@@ -11,6 +11,7 @@ ssh root@103.81.84.102
 Cấu hình server nằm ở `docker-compose.server.yml`:
 
 - chỉ broker mở cổng ra ngoài (**8080**), Fault Injection luôn tắt;
+- PostgreSQL lưu hàng đợi bền vững trong named volume `postgres_data` (không mở cổng DB ra ngoài);
 - `test-agent` (agent_id `agent_B`) chạy nội bộ, không mở cổng, dùng để kiểm tra broker;
 - container tự khởi động lại khi lỗi hoặc khi server reboot; log giới hạn 30 MB mỗi container.
 
@@ -31,6 +32,8 @@ cp .env.example .env
 
 File `.env` đặt sẵn `COMPOSE_FILE=docker-compose.server.yml`, nên trong thư mục này mọi lệnh
 `docker compose ...` đều chạy cấu hình server (không bật nhầm bản demo có Fault Injection).
+Trước khi khởi động, thay `POSTGRES_PASSWORD` bằng mật khẩu ngẫu nhiên dài chỉ gồm ký tự URL-safe.
+Không commit file `.env`; sao lưu PostgreSQL volume định kỳ.
 
 ## 3. Chạy
 
@@ -47,7 +50,7 @@ Cột STATUS của `broker` phải là `healthy`.
 Trên server, gửi một tin tới `test-agent` (mỗi lần thử đổi `message_id`, trùng thì broker trả `duplicate: true`):
 
 ```bash
-curl -s localhost:8080/healthz
+curl -s localhost:8080/readyz
 curl -s -X POST localhost:8080/send -H 'Content-Type: application/json' -H 'X-Trace-Id: smoke-1' \
   -d '{"message_id":"smoke-1","timestamp":"2026-11-17T08:00:00Z","from":"admin","to":"agent_B","type":"request","payload":{"ping":true}}'
 docker compose logs test-agent | tail -5
@@ -55,8 +58,9 @@ docker compose logs test-agent | tail -5
 
 Log của `test-agent` phải có dòng `processed message smoke-1`.
 
-Từ máy khác, mở `http://103.81.84.102:8080/healthz` trong trình duyệt, thấy `ok` là các nhóm đã kết nối
-được. Nếu không vào được thì cổng 8080 đang bị tường lửa chặn: nhờ thầy mở cổng 8080 (TCP).
+Từ máy khác, mở `http://103.81.84.102:8080/healthz` trong trình duyệt, thấy `ok` là broker còn sống.
+`/readyz` kiểm tra thêm kết nối PostgreSQL. Nếu không vào được thì cổng 8080 đang bị tường lửa chặn:
+nhờ thầy mở cổng 8080 (TCP).
 
 ## 5. Thêm agent của nhóm khác
 
@@ -92,8 +96,10 @@ docker compose up -d --build
 
 ## Lưu ý
 
-- Broker hiện lưu tin trong RAM: mỗi lần khởi động lại (thêm agent, cập nhật code) thì tin đang chờ
-  giao sẽ mất. Sẽ hết khi có phần lưu database.
+- PostgreSQL volume giữ message qua lần khởi động lại broker. `docker compose down` không xóa dữ liệu;
+  tránh `docker compose down -v` trừ khi chủ ý xóa toàn bộ message và database.
+- Migration schema được broker tự áp dụng khi khởi động. Mật khẩu DB được cấp qua `.env` và không
+  được mở cổng PostgreSQL ra Internet.
 - Chưa có xác thực token: ai biết địa chỉ cũng gửi tin được. Sẽ bổ sung khi Team 3 chốt định dạng token.
 - Nếu bật tường lửa `ufw` trên server: Docker tự mở cổng của container qua iptables, nên rule `ufw` không
   chặn được cổng 8080. Muốn chặn thì sửa `ports` trong `docker-compose.server.yml`.

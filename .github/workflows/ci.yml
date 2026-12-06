@@ -17,6 +17,22 @@ jobs:
   test:
     name: Go vet + test (race)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: message_broker
+          POSTGRES_USER: broker
+          POSTGRES_PASSWORD: broker-test-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U broker -d message_broker"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://broker:broker-test-password@localhost:5432/message_broker?sslmode=disable
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -67,7 +83,7 @@ jobs:
           docker compose ps 2>&1 | tee -a up.log
       - name: Smoke test
         run: |
-          curl -fsS localhost:8080/healthz | tee smoke.log
+          curl -fsS localhost:8080/readyz | tee smoke.log
           fault=$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/admin/fault)
           [ "$fault" = 404 ] || { echo "/admin/fault must be disabled on the server, got HTTP $fault" | tee -a smoke.log; exit 1; }
           if curl -s -m 2 -o /dev/null localhost:8081/stats; then echo "test-agent port 8081 must not be published" | tee -a smoke.log; exit 1; fi

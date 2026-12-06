@@ -11,6 +11,8 @@ import (
 	"message-broker/models"
 )
 
+const maxTTLSeconds = (1<<63 - 1) / int64(time.Second)
+
 var (
 	// ErrMessageIDConflict indicates an existing ID was reused for different content.
 	ErrMessageIDConflict = errors.New("message_id already exists with different content")
@@ -54,6 +56,10 @@ type MessageStore interface {
 	// Unclaim ends a delivery claim that never reached the agent (it has no webhook):
 	// the claim does not count as an attempt and the message stays due.
 	Unclaim(messageID, leaseToken string) error
+	// ListDeadLetters returns expired messages ordered by expiration time.
+	ListDeadLetters(limit int) ([]MessageRecord, error)
+	// ExpireDue moves messages whose TTL has elapsed to the dead-letter state.
+	ExpireDue() error
 }
 
 // MemoryStore is a process-local implementation of MessageStore.
@@ -70,9 +76,17 @@ func NewMemoryStore() *MemoryStore {
 // Accept inserts a new message once or reports an identical prior submission.
 func (s *MemoryStore) Accept(record MessageRecord) (MessageRecord, bool, error) {
 	messageID := record.Envelope.MessageID
+	if record.Envelope.TTL < 0 || int64(record.Envelope.TTL) > maxTTLSeconds {
+		return MessageRecord{}, false, ErrInvalidTTL
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now()
+	s.expireMessagesLocked(now)
+	if messageExpired(record.Envelope, now) {
+		record.Status = StatusDeadLetter
+	}
 	if existing, ok := s.messages[messageID]; ok {
 		if !bytes.Equal(existing.Encoded, record.Encoded) {
 			copy, err := cloneRecord(existing)
@@ -98,6 +112,7 @@ func (s *MemoryStore) Accept(record MessageRecord) (MessageRecord, bool, error) 
 func (s *MemoryStore) Acknowledge(messageID, agentID, outcome string, retryAt time.Time) (MessageRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expireMessagesLocked(time.Now())
 
 	record, ok := s.messages[messageID]
 	if !ok {
@@ -109,6 +124,13 @@ func (s *MemoryStore) Acknowledge(messageID, agentID, outcome string, retryAt ti
 			return MessageRecord{}, err
 		}
 		return copy, ErrAgentMismatch
+	}
+	if record.Status == StatusDeadLetter {
+		copy, err := cloneRecord(record)
+		if err != nil {
+			return MessageRecord{}, err
+		}
+		return copy, ErrMessageDeadLetter
 	}
 
 	if outcome == AckSuccess {
@@ -124,6 +146,7 @@ func (s *MemoryStore) Acknowledge(messageID, agentID, outcome string, retryAt ti
 func (s *MemoryStore) Get(messageID string) (MessageRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expireMessagesLocked(time.Now())
 
 	record, ok := s.messages[messageID]
 	if !ok {
@@ -137,6 +160,7 @@ func (s *MemoryStore) Get(messageID string) (MessageRecord, bool, error) {
 func (s *MemoryStore) ClaimDue(now, leaseUntil time.Time, leaseToken string, skip func(string) bool) (MessageRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expireMessagesLocked(now)
 
 	messageIDs := s.dueLocked(now, func(record MessageRecord) bool {
 		return skip == nil || !skip(record.Envelope.To)
@@ -158,6 +182,7 @@ func (s *MemoryStore) ClaimDue(now, leaseUntil time.Time, leaseToken string, ski
 func (s *MemoryStore) ClaimDueFor(agentID string, now, nextAttemptAt time.Time, limit int) ([]MessageRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expireMessagesLocked(now)
 
 	messageIDs := s.dueLocked(now, func(record MessageRecord) bool {
 		return record.Envelope.To == agentID
@@ -247,6 +272,71 @@ func (s *MemoryStore) Unclaim(messageID, leaseToken string) error {
 	}
 	s.messages[messageID] = record
 	return nil
+}
+
+// ListDeadLetters returns expired messages in expiration order.
+func (s *MemoryStore) ListDeadLetters(limit int) ([]MessageRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireMessagesLocked(time.Now())
+
+	messageIDs := make([]string, 0)
+	for messageID, record := range s.messages {
+		if record.Status == StatusDeadLetter {
+			messageIDs = append(messageIDs, messageID)
+		}
+	}
+	sort.Slice(messageIDs, func(i, j int) bool {
+		left, right := s.messages[messageIDs[i]], s.messages[messageIDs[j]]
+		leftExpiry := messageExpiresAt(left.Envelope)
+		rightExpiry := messageExpiresAt(right.Envelope)
+		if leftExpiry.Equal(rightExpiry) {
+			return messageIDs[i] < messageIDs[j]
+		}
+		return leftExpiry.Before(rightExpiry)
+	})
+	if len(messageIDs) > limit {
+		messageIDs = messageIDs[:limit]
+	}
+	records := make([]MessageRecord, 0, len(messageIDs))
+	for _, messageID := range messageIDs {
+		record, err := cloneRecord(s.messages[messageID])
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, record)
+	}
+	return records, nil
+}
+
+// ExpireDue moves messages whose TTL has elapsed into the dead-letter state.
+func (s *MemoryStore) ExpireDue() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireMessagesLocked(time.Now())
+	return nil
+}
+
+func (s *MemoryStore) expireMessagesLocked(now time.Time) {
+	for messageID, record := range s.messages {
+		if record.Status == StatusPending && messageExpired(record.Envelope, now) {
+			record.Status = StatusDeadLetter
+			record.LeaseUntil = time.Time{}
+			record.LeaseToken = ""
+			s.messages[messageID] = record
+		}
+	}
+}
+
+func messageExpired(envelope models.MessageEnvelope, now time.Time) bool {
+	return envelope.TTL > 0 && !now.Before(messageExpiresAt(envelope))
+}
+
+func messageExpiresAt(envelope models.MessageEnvelope) time.Time {
+	if envelope.TTL <= 0 {
+		return time.Time{}
+	}
+	return envelope.Timestamp.Add(time.Duration(envelope.TTL) * time.Second)
 }
 
 // cloneRecord copies mutable fields so callers cannot mutate stored state.
