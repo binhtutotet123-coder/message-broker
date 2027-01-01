@@ -48,11 +48,11 @@ Màn hình hiện log trực tiếp của cả ba (đã rút gọn), tự dừng
 ```
 [dieu_phoi] gửi REQUEST tới tin_tuc: {"query": "tin công nghệ hôm nay"} (conversation=conv-f55ddd, trace=demo-cf98c8b7)
 [dieu_phoi] broker trả 202 Accepted cho tin ca65...
-broker        | Accepted message ca65... for tin_tuc (duplicate=false)
+broker        | Accepted message ca65... from dieu_phoi for tin_tuc (duplicate=false)
 broker        | Agent tin_tuc accepted message ca65... via HTTP 200 OK; waiting for ACK
 demo-tin-tuc  | [tin_tuc] nhận REQUEST ca65... từ dieu_phoi conversation=conv-f55ddd payload={"query": ...}
 demo-tin-tuc  | [tin_tuc] đang gọi AI tìm tin (2 giây)...
-broker        | Accepted message 5e3d... for dieu_phoi (duplicate=false)
+broker        | Accepted message 5e3d... from tin_tuc for dieu_phoi (duplicate=false)
 demo-tin-tuc  | [tin_tuc] đã gửi RESPONSE về dieu_phoi (reply_to=ca65...)
 broker        | ACK success from tin_tuc for message ca65...; status now Delivered after 1 attempt(s)
 broker        | Agent dieu_phoi accepted message 5e3d... via HTTP 200 OK; waiting for ACK
@@ -153,9 +153,9 @@ Cửa sổ 1 hiện câu trả lời của `tin_tuc` (3 tin) và dòng `đã g�
 
 ```
 broker        | Agent laptop_nhom2 is polling GET /receive: its messages wait at the broker instead of being pushed to a webhook
-broker        | Accepted message 86f1... for tin_tuc (duplicate=false)
+broker        | Accepted message 86f1... from laptop_nhom2 for tin_tuc (duplicate=false)
 broker        | Agent tin_tuc accepted message 86f1... at http://demo-tin-tuc:9102/webhook/receive via HTTP 200 OK; waiting for ACK
-broker        | Accepted message ddd9... for laptop_nhom2 (duplicate=false)
+broker        | Accepted message ddd9... from tin_tuc for laptop_nhom2 (duplicate=false)
 broker        | ACK success from tin_tuc for message 86f1...; status now Delivered after 1 attempt(s)
 broker        | Agent laptop_nhom2 pulled message ddd9... via GET /receive; waiting for ACK
 broker        | ACK success from laptop_nhom2 for message ddd9...; status now Delivered after 1 attempt(s)

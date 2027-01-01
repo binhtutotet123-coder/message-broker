@@ -104,7 +104,7 @@ func (s *apiServer) sendHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("[Broker][%s] Accepted message %s for %s (duplicate=%t)", snapshot.TraceID, snapshot.MessageID, envelope.To, duplicate)
+	log.Printf("[Broker][%s] Accepted message %s from %s for %s (duplicate=%t)", snapshot.TraceID, snapshot.MessageID, envelope.From, envelope.To, duplicate)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	if err := json.NewEncoder(w).Encode(map[string]interface{}{
